@@ -7,11 +7,13 @@ from coffee_roast_invariant.caramel_curve_scale.contracts import (
 )
 from coffee_roast_invariant.caramel_curve_scale.service import (
     CaramelCurveScaleService,
+    ScaleAnchorAccumulator,
 )
 
 __all__ = [
     "CaramelCurveScaleService",
     "CurveScaleAnchor",
+    "ScaleAnchorAccumulator",
     "ScaleConfig",
     "ScaledRoastFeature",
 ]

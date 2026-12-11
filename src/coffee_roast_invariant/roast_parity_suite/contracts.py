@@ -110,3 +110,36 @@ class BenchReport:
             "peak_memory_kib": round(self.peak_memory_kib, 2),
             "final_digest": self.final_digest,
         }
+
+
+@dataclass(frozen=True)
+class SplitBatchReconcileReport:
+    """Result of reconciling split micro-batch commits against one whole batch."""
+
+    reconciled: bool
+    total_samples: int
+    baseline_offset: float
+    whole_digest: str
+    split_digest: str
+    whole_caramelization_index: str
+    split_caramelization_index: str
+    whole_weights: tuple[str, str, str, str]
+    split_weights: tuple[str, str, str, str]
+    split_versions: int
+    mismatches: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize the split-batch reconciliation result for API/CLI use."""
+        return {
+            "reconciled": self.reconciled,
+            "total_samples": self.total_samples,
+            "baseline_offset": self.baseline_offset,
+            "whole_digest": self.whole_digest,
+            "split_digest": self.split_digest,
+            "whole_caramelization_index": self.whole_caramelization_index,
+            "split_caramelization_index": self.split_caramelization_index,
+            "whole_weights": list(self.whole_weights),
+            "split_weights": list(self.split_weights),
+            "split_versions": self.split_versions,
+            "mismatches": list(self.mismatches),
+        }

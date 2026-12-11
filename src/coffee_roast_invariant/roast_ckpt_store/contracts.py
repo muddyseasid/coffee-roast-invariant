@@ -43,6 +43,11 @@ class RoastCheckpointRecord:
     quarantined_drums: tuple[str, ...]
     status: str
     created_at_ms: int
+    model_applied: bool = True
+    drift_alert: bool = False
+    release_decision: str = ""
+    release_confidence: str = ""
+    release_rationale: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """Convert checkpoint record into a JSON-serializable dictionary."""
@@ -59,6 +64,11 @@ class RoastCheckpointRecord:
             "quarantined_drums": list(self.quarantined_drums),
             "status": self.status,
             "created_at_ms": self.created_at_ms,
+            "model_applied": self.model_applied,
+            "drift_alert": self.drift_alert,
+            "release_decision": self.release_decision,
+            "release_confidence": self.release_confidence,
+            "release_rationale": self.release_rationale,
         }
 
 

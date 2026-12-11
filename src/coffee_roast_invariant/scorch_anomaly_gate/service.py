@@ -62,6 +62,12 @@ class ScorchAnomalyGateService:
             self._baseline_index = Decimal(restored_baseline)
             self._observations = 1
 
+    def retain_quarantine(self, drum_id: str, reason: str = "restored_from_checkpoint") -> None:
+        """Re-arm a quarantine after rollback so the prior hold posture is restored."""
+        clean_drum = drum_id.strip().upper()
+        if clean_drum:
+            self._quarantined_drums[clean_drum] = reason
+
     def safe_normalized_weights(
         self,
         raw_scores: dict[str, Decimal | float | str],
@@ -145,6 +151,77 @@ class ScorchAnomalyGateService:
                     self._baseline_index = alpha * batch_index + (Decimal("1") - alpha) * prior_baseline
                 self._observations += 1
 
+            return self._score_drums(
+                snapshot=snapshot,
+                batch_index=batch_index,
+                prior_baseline=prior_baseline,
+                drift_delta=drift_delta,
+                drift_alert=drift_alert,
+                quarantine_limit=quarantine_limit,
+                extreme_cap=extreme_cap,
+                raw_severity_overrides=raw_severity_overrides,
+            )
+
+    def preview_snapshot(
+        self,
+        snapshot: LotReductionSnapshot,
+        raw_severity_overrides: dict[str, float] | None = None,
+    ) -> ScorchGateVerdict:
+        """Evaluate a snapshot without mutating EMA baseline, observations, or quarantine.
+
+        Used to detect scorched drums on a candidate batch *before* the formal
+        model is touched, so an alerted roast can be isolated and re-evaluated
+        on a clean snapshot without polluting either the model or the gate.
+        """
+        if snapshot.profile_epoch != self._active_epoch:
+            raise ValueError(
+                f"Epoch fence violation in scorch gate: got {snapshot.profile_epoch}, "
+                f"active {self._active_epoch}"
+            )
+
+        with localcontext() as ctx:
+            ctx.prec = self._config.decimal_precision
+            batch_index = Decimal(snapshot.caramelization_index)
+            drift_limit = Decimal(self._config.drift_z_threshold)
+            quarantine_limit = Decimal(self._config.quarantine_score_limit)
+            extreme_cap = Decimal(self._config.extreme_temp_z_cap)
+
+            if self._baseline_index is None:
+                prior_baseline = batch_index
+                drift_delta = Decimal("0")
+                drift_alert = False
+            else:
+                prior_baseline = self._baseline_index
+                drift_delta = abs(batch_index - prior_baseline)
+                drift_alert = drift_delta > drift_limit
+
+            return self._score_drums(
+                snapshot=snapshot,
+                batch_index=batch_index,
+                prior_baseline=prior_baseline,
+                drift_delta=drift_delta,
+                drift_alert=drift_alert,
+                quarantine_limit=quarantine_limit,
+                extreme_cap=extreme_cap,
+                raw_severity_overrides=raw_severity_overrides,
+                mutate_quarantine=False,
+            )
+
+    def _score_drums(
+        self,
+        snapshot: LotReductionSnapshot,
+        batch_index: Decimal,
+        prior_baseline: Decimal,
+        drift_delta: Decimal,
+        drift_alert: bool,
+        quarantine_limit: Decimal,
+        extreme_cap: Decimal,
+        raw_severity_overrides: dict[str, float] | None = None,
+        mutate_quarantine: bool = True,
+    ) -> ScorchGateVerdict:
+        """Score per-drum risk, optionally retaining quarantine state on commit."""
+        with localcontext() as ctx:
+            ctx.prec = self._config.decimal_precision
             drum_ids = sorted(snapshot.per_drum_caramel.keys())
             if not drum_ids:
                 return ScorchGateVerdict(
@@ -178,6 +255,7 @@ class ScorchAnomalyGateService:
 
             drum_scores: list[DrumRiskScore] = []
             can_quarantine_relative = len(drum_ids) >= self._config.min_drums_for_quarantine
+            preview_quarantined = set(self._quarantined_drums.keys())
 
             for drum in drum_ids:
                 score_val = drum_caramel_dec[drum]
@@ -193,10 +271,15 @@ class ScorchAnomalyGateService:
                     reason = "cross_drum_scorch_outlier"
 
                 if quarantined:
-                    self._quarantined_drums[drum] = reason
+                    if mutate_quarantine:
+                        self._quarantined_drums[drum] = reason
+                    else:
+                        preview_quarantined.add(drum)
                 elif drum in self._quarantined_drums:
                     quarantined = True
                     reason = f"retained:{self._quarantined_drums[drum]}"
+                    if not mutate_quarantine:
+                        preview_quarantined.add(drum)
 
                 drum_scores.append(
                     DrumRiskScore(
@@ -210,13 +293,18 @@ class ScorchAnomalyGateService:
                     )
                 )
 
+            effective_quarantine = (
+                self.quarantined_drums
+                if mutate_quarantine
+                else tuple(sorted(preview_quarantined))
+            )
             return ScorchGateVerdict(
                 profile_epoch=self._active_epoch,
                 batch_caramel_index=self._quantize(batch_index),
                 baseline_caramel_index=self._quantize(prior_baseline),
                 drift_delta=self._quantize(drift_delta),
                 drift_alert=drift_alert,
-                quarantined_drums=self.quarantined_drums,
+                quarantined_drums=effective_quarantine,
                 drum_scores=tuple(drum_scores),
                 weight_sum_check=self._quantize(weight_sum),
             )

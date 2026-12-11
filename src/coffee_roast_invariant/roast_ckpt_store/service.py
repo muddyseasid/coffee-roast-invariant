@@ -23,9 +23,19 @@ from coffee_roast_invariant.roast_ckpt_store.contracts import (
 
 _SCHEMA_DDL: tuple[str, ...] = (
     "CREATE TABLE IF NOT EXISTS ledger_meta (meta_key TEXT PRIMARY KEY, meta_value TEXT NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS roast_checkpoints (version INTEGER PRIMARY KEY, profile_epoch INTEGER NOT NULL, batch_key TEXT NOT NULL UNIQUE, payload_hash TEXT NOT NULL, step_index INTEGER NOT NULL, active_count INTEGER NOT NULL, caramelization_index TEXT NOT NULL, weights_json TEXT NOT NULL, reduction_digest TEXT NOT NULL, quarantined_json TEXT NOT NULL, status TEXT NOT NULL, created_at_ms INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS roast_checkpoints (version INTEGER PRIMARY KEY, profile_epoch INTEGER NOT NULL, batch_key TEXT NOT NULL UNIQUE, payload_hash TEXT NOT NULL, step_index INTEGER NOT NULL, active_count INTEGER NOT NULL, caramelization_index TEXT NOT NULL, weights_json TEXT NOT NULL, reduction_digest TEXT NOT NULL, quarantined_json TEXT NOT NULL, status TEXT NOT NULL, created_at_ms INTEGER NOT NULL, model_applied INTEGER NOT NULL DEFAULT 1, drift_alert INTEGER NOT NULL DEFAULT 0, release_decision TEXT NOT NULL DEFAULT '', release_confidence TEXT NOT NULL DEFAULT '', release_rationale TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE IF NOT EXISTS drum_revisions (rev_id INTEGER PRIMARY KEY AUTOINCREMENT, checkpoint_version INTEGER NOT NULL, profile_epoch INTEGER NOT NULL, drum_id TEXT NOT NULL, lot_code TEXT NOT NULL, sample_count INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 1)",
     "CREATE TABLE IF NOT EXISTS retracted_roasts (retraction_id INTEGER PRIMARY KEY AUTOINCREMENT, profile_epoch INTEGER NOT NULL, drum_id TEXT NOT NULL, lot_code TEXT NOT NULL, reason TEXT NOT NULL, retracted_count INTEGER NOT NULL, created_at_ms INTEGER NOT NULL)",
+)
+
+# Columns added after the initial ledger snapshot; applied idempotently so
+# pre-existing SQLite files open cleanly without losing their release state.
+_COLUMN_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("model_applied", "INTEGER NOT NULL DEFAULT 1"),
+    ("drift_alert", "INTEGER NOT NULL DEFAULT 0"),
+    ("release_decision", "TEXT NOT NULL DEFAULT ''"),
+    ("release_confidence", "TEXT NOT NULL DEFAULT ''"),
+    ("release_rationale", "TEXT NOT NULL DEFAULT ''"),
 )
 
 _GENESIS_WEIGHTS = '["0.450000000000","-0.150000000000","0.250000000000","0.150000000000"]'
@@ -57,11 +67,24 @@ class RoastCkptStoreService:
             try:
                 for stmt in _SCHEMA_DDL:
                     cur.execute(stmt)
+                existing_columns = {
+                    row["name"]
+                    for row in cur.execute("PRAGMA table_info(roast_checkpoints)").fetchall()
+                }
+                for column_name, column_ddl in _COLUMN_MIGRATIONS:
+                    if column_name not in existing_columns:
+                        cur.execute(
+                            f"ALTER TABLE roast_checkpoints ADD COLUMN {column_name} {column_ddl}"
+                        )
                 cur.execute("INSERT OR IGNORE INTO ledger_meta VALUES ('active_version', '0')")
                 cur.execute("INSERT OR IGNORE INTO ledger_meta VALUES ('active_epoch', '1')")
                 cur.execute(
-                    "INSERT OR IGNORE INTO roast_checkpoints VALUES "
-                    "(0, 1, '__genesis__', 'genesis', 0, 0, '0.000000000000', ?, 'genesis', '[]', 'ACTIVE', 0)",
+                    "INSERT OR IGNORE INTO roast_checkpoints "
+                    "(version, profile_epoch, batch_key, payload_hash, step_index, active_count, "
+                    "caramelization_index, weights_json, reduction_digest, quarantined_json, status, "
+                    "created_at_ms, model_applied, drift_alert, release_decision, release_confidence, "
+                    "release_rationale) VALUES "
+                    "(0, 1, '__genesis__', 'genesis', 0, 0, '0.000000000000', ?, 'genesis', '[]', 'ACTIVE', 0, 1, 0, '', '', '')",
                     (_GENESIS_WEIGHTS,),
                 )
                 cur.execute("COMMIT")
@@ -74,11 +97,17 @@ class RoastCkptStoreService:
     def _row_to_record(row: sqlite3.Row) -> RoastCheckpointRecord:
         w = json.loads(row["weights_json"])
         q = json.loads(row["quarantined_json"])
+        keys = row.keys()
         return RoastCheckpointRecord(
             int(row["version"]), int(row["profile_epoch"]), str(row["batch_key"]), str(row["payload_hash"]),
             int(row["step_index"]), int(row["active_count"]), str(row["caramelization_index"]),
             (str(w[0]), str(w[1]), str(w[2]), str(w[3])), str(row["reduction_digest"]),
             tuple(str(item) for item in q), str(row["status"]), int(row["created_at_ms"]),
+            model_applied=bool(row["model_applied"]) if "model_applied" in keys else True,
+            drift_alert=bool(row["drift_alert"]) if "drift_alert" in keys else False,
+            release_decision=str(row["release_decision"]) if "release_decision" in keys else "",
+            release_confidence=str(row["release_confidence"]) if "release_confidence" in keys else "",
+            release_rationale=str(row["release_rationale"]) if "release_rationale" in keys else "",
         )
 
     def _read_meta(self, cur: sqlite3.Cursor) -> tuple[int, int]:
@@ -137,6 +166,11 @@ class RoastCkptStoreService:
         reduction_digest: str,
         quarantined_drums: Sequence[str] = (),
         drum_revisions: Sequence[tuple[str, str, int]] = (),
+        model_applied: bool = True,
+        drift_alert: bool = False,
+        release_decision: str = "",
+        release_confidence: str = "",
+        release_rationale: str = "",
     ) -> CommitOutcome:
         """Atomically commit a checkpoint with optimistic locking and idempotency."""
         if not batch_key.strip():
@@ -172,11 +206,18 @@ class RoastCkptStoreService:
                     (next_ver,),
                 )
                 cur.execute(
-                    "INSERT INTO roast_checkpoints VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?)",
+                    "INSERT INTO roast_checkpoints "
+                    "(version, profile_epoch, batch_key, payload_hash, step_index, active_count, "
+                    "caramelization_index, weights_json, reduction_digest, quarantined_json, status, "
+                    "created_at_ms, model_applied, drift_alert, release_decision, release_confidence, "
+                    "release_rationale) VALUES "
+                    "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?, ?, ?)",
                     (
                         next_ver, active_epoch, batch_key, payload_hash, int(step_index),
                         int(active_count), str(caramelization_index), json.dumps(list(weights)),
                         str(reduction_digest), json.dumps(sorted(set(quarantined_drums))), now_ms,
+                        1 if model_applied else 0, 1 if drift_alert else 0,
+                        str(release_decision), str(release_confidence), str(release_rationale),
                     ),
                 )
                 for drum_id, lot_code, sample_count in drum_revisions:

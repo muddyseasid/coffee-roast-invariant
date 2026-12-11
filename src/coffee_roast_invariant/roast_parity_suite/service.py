@@ -19,6 +19,7 @@ from coffee_roast_invariant.roast_parity_suite.contracts import (
     FaultReplayReport,
     ParityModeResult,
     ParitySuiteReport,
+    SplitBatchReconcileReport,
 )
 from coffee_roast_invariant.roaster_drum_intake import (
     IntakePolicy,
@@ -81,8 +82,20 @@ class RoastParitySuiteService:
         intake = RoasterDrumIntakeService()
         report = intake.ingest_points(points, profile_epoch=1)
         _, scaled = CaramelCurveScaleService(active_epoch=1).fit_and_transform(report.accepted, profile_epoch=1)
+
+        # Mirror the pipeline's scorch isolation: preview the full snapshot to
+        # identify quarantined drums, then re-reduce on the clean samples so the
+        # sharded topology reconciles exactly with the staged pipeline modes.
+        opt_preview = MaillardStepOptService(active_epoch=1)
+        preview_reducer = BeanLotReducerService(active_epoch=1)
+        preview_reducer.stage_features(scaled, profile_epoch=1)
+        preview_snap = preview_reducer.reduce_all(model_weights=opt_preview.current_weights_tuple())
+        preview_verdict = ScorchAnomalyGateService(active_epoch=1).preview_snapshot(preview_snap)
+        isolated = set(preview_verdict.quarantined_drums)
+        clean_scaled = [feat for feat in scaled if feat.drum_id not in isolated]
+
         by_bucket: dict[int, list] = {}
-        for feat in scaled:
+        for feat in clean_scaled:
             by_bucket.setdefault(feat.radix_bucket, []).append(feat)
         opt = MaillardStepOptService(active_epoch=1)
         cur_w = opt.current_weights_tuple()
@@ -92,11 +105,16 @@ class RoastParitySuiteService:
             worker.stage_features(by_bucket.get(bid, []), profile_epoch=1)
             shard_aggs.append(worker.reduce_bucket(bid, model_weights=cur_w))
         snap = BeanLotReducerService(active_epoch=1).merge_aggregates(shard_aggs, profile_epoch=1, retracted_count=0)
-        step = opt.apply_step(profile_epoch=1, snapshot=snap)
+        # Isolated roasts must not train the formal model, matching the
+        # pipeline's optimizer noop on quarantined batches.
+        if isolated:
+            step = opt.noop_step(profile_epoch=1)
+        else:
+            step = opt.apply_step(profile_epoch=1, snapshot=snap)
         verd = ScorchAnomalyGateService(active_epoch=1).evaluate_snapshot(snap)
         return ParityModeResult(
             "sharded", snap.active_count, snap.caramelization_index, snap.digest,
-            step.weights_after, step.weight_digest, verd.quarantined_drums,
+            step.weights_after, step.weight_digest, tuple(sorted(set(verd.quarantined_drums) | isolated)),
         )
 
     def run_six_mode_parity(
@@ -201,6 +219,94 @@ class RoastParitySuiteService:
         return FaultReplayReport(
             parity.all_matched, shift_ok, causal_ok, idem_ok, opt_lock_ok, retract_ok, rb_ok, ext_ok, all_ok,
             {"parity_digest": parity.reference_digest, "parity_modes": len(parity.modes), "extreme_weight_sum": str(w_sum)},
+        )
+
+    def run_split_batch_reconcile(
+        self,
+        points: Sequence[RoastTelemetryPoint],
+        chunk_size: int = 4,
+        baseline_offset: float = 0.0,
+    ) -> SplitBatchReconcileReport:
+        """Assert split micro-batch commits reconcile with one whole-batch commit.
+
+        The same telemetry is ingested twice on independent pipelines: once as a
+        single whole batch and once as sequential micro-batch commits. The
+        epoch-wide scale accumulator must make the final reduction digest,
+        caramelization index, and optimizer weights identical, including when a
+        large constant bean-temperature baseline offset is applied while the
+        exhaust airflow stays unchanged.
+        """
+        step = max(1, int(chunk_size))
+        shifted = [
+            RoastTelemetryPoint(
+                p.drum_id, p.lot_code, p.tick_ms, p.bean_temp_c + baseline_offset,
+                p.exhaust_airflow_cfm, p.rate_of_rise_cpm, p.first_crack_offset_s,
+                p.batch_weight_kg, p.is_padding, p.drum_idle, p.profile_epoch,
+            )
+            for p in points
+        ]
+
+        whole_pipe = RoastBatchPipeline(db_path=":memory:")
+        try:
+            whole_out = whole_pipe.ingest_batch(
+                "reconcile-whole", shifted, expected_version=0, lot_key="reconcile-lot"
+            )
+            whole_red = whole_out["reduction"]
+            whole_weights = tuple(str(v) for v in whole_out["optimizer_step"]["weights_after"])
+        finally:
+            whole_pipe.close()
+
+        split_pipe = RoastBatchPipeline(db_path=":memory:")
+        split_versions = 0
+        try:
+            expected = 0
+            final_record = None
+            chunk_offsets = list(range(0, len(shifted), step))
+            for index, offset in enumerate(chunk_offsets):
+                chunk = shifted[offset : offset + step]
+                is_final = index == len(chunk_offsets) - 1
+                out = split_pipe.ingest_batch(
+                    f"reconcile-split-{offset}", chunk, expected_version=expected,
+                    lot_key="reconcile-lot", finalize_lot=is_final,
+                )
+                expected = int(out["version"])
+                split_versions += 1
+                final_record = out["checkpoint"]
+            split_weights = tuple(split_pipe.optimizer.current_weights_tuple())
+        finally:
+            split_pipe.close()
+
+        assert final_record is not None
+        split_digest = str(final_record["reduction_digest"])
+        split_caramel = str(final_record["caramelization_index"])
+        split_active = int(final_record["active_count"])
+
+        mismatches: list[str] = []
+        if whole_red["digest"] != split_digest:
+            mismatches.append(f"digest:{whole_red['digest']}!={split_digest}")
+        if whole_red["caramelization_index"] != split_caramel:
+            mismatches.append(
+                f"caramelization_index:{whole_red['caramelization_index']}!={split_caramel}"
+            )
+        if whole_weights != split_weights:
+            mismatches.append(f"weights:{whole_weights}!={split_weights}")
+        if whole_red["active_count"] != split_active:
+            mismatches.append(
+                f"active_count:{whole_red['active_count']}!={split_active}"
+            )
+
+        return SplitBatchReconcileReport(
+            reconciled=not mismatches,
+            total_samples=len(shifted),
+            baseline_offset=float(baseline_offset),
+            whole_digest=str(whole_red["digest"]),
+            split_digest=split_digest,
+            whole_caramelization_index=str(whole_red["caramelization_index"]),
+            split_caramelization_index=split_caramel,
+            whole_weights=whole_weights,
+            split_weights=split_weights,
+            split_versions=split_versions,
+            mismatches=tuple(mismatches),
         )
 
     def run_benchmark(self, num_items: int = 300, batch_size: int = 30, seed: int = 1505) -> BenchReport:

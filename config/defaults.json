@@ -33,6 +33,13 @@
     "ema_alpha": "0.25",
     "min_drums_for_quarantine": 2
   },
+  "release_gate": {
+    "min_release_samples": 8,
+    "confident_sample_size": 24,
+    "max_hold_quarantined_drums": 0,
+    "max_hold_risk_fraction": "0.25",
+    "max_hold_mean_risk_weight": "0.40"
+  },
   "checkpoint_store": {
     "db_path": ":memory:",
     "json_mirror_path": null,

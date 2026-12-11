@@ -112,6 +112,57 @@ class TestApiAndCli(unittest.TestCase):
         finally:
             pipe.close()
 
+    def test_dispatcher_reconcile_route_and_lot_ingest(self) -> None:
+        pipe = RoastBatchPipeline(db_path=":memory:")
+        try:
+            dispatcher = RoastApiDispatcher(pipe)
+            pts = self._sample_points_payload(16)
+
+            st_mid, mid = dispatcher.dispatch(
+                "POST",
+                "/api/v1/roasts/ingest",
+                json.dumps(
+                    {
+                        "batch_key": "lot-mid",
+                        "points": pts[:8],
+                        "expected_version": 0,
+                        "lot_key": "LOT-X",
+                        "finalize_lot": False,
+                    }
+                ).encode("utf-8"),
+            )
+            self.assertEqual(st_mid, 200)
+            self.assertFalse(mid["model_applied"])
+            self.assertFalse(mid["finalize_lot"])
+
+            st_fin, fin = dispatcher.dispatch(
+                "POST",
+                "/api/v1/roasts/ingest",
+                json.dumps(
+                    {
+                        "batch_key": "lot-fin",
+                        "points": pts[8:],
+                        "expected_version": 1,
+                        "lot_key": "LOT-X",
+                        "finalize_lot": True,
+                    }
+                ).encode("utf-8"),
+            )
+            self.assertEqual(st_fin, 200)
+            self.assertTrue(fin["model_applied"])
+            self.assertIn("rationale", fin["release_decision"])
+
+            st_rec, rec = dispatcher.dispatch(
+                "POST",
+                "/api/v1/roasts/reconcile",
+                json.dumps({"items": 16, "chunk_size": 4, "baseline_offset": 1e9}).encode("utf-8"),
+            )
+            self.assertEqual(st_rec, 200)
+            self.assertTrue(rec["reconciled"])
+            self.assertEqual(rec["whole_digest"], rec["split_digest"])
+        finally:
+            pipe.close()
+
     def test_ephemeral_port_http_server_smoke(self) -> None:
         server, pipe = create_server(host="127.0.0.1", port=0, db_path=":memory:")
         port = server.server_address[1]

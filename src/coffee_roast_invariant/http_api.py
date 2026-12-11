@@ -26,6 +26,7 @@ ROUTES_CATALOG: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/api/v1/roasts/checkpoint", "summary": "Inspect active or historical checkpoint state"},
     {"method": "POST", "path": "/api/v1/roasts/rollback", "summary": "Roll back checkpoint version and advance epoch fence"},
     {"method": "POST", "path": "/api/v1/roasts/verify", "summary": "Run six-mode parity or full fault-replay verification"},
+    {"method": "POST", "path": "/api/v1/roasts/reconcile", "summary": "Reconcile split micro-batch commits against one whole-batch commit"},
 )
 
 
@@ -98,12 +99,16 @@ class RoastApiDispatcher:
                 points = [RoastTelemetryPoint.from_dict(item) for item in raw_points]
                 expected_ver = body.get("expected_version")
                 cutoff_ms = body.get("causal_cutoff_ms")
+                lot_key = body.get("lot_key")
+                finalize_lot = bool(body.get("finalize_lot", True))
                 with self._lock:
                     result = self._pipeline.ingest_batch(
                         batch_key=batch_key,
                         points=points,
                         expected_version=int(expected_ver) if expected_ver is not None else None,
                         causal_cutoff_ms=int(cutoff_ms) if cutoff_ms is not None else None,
+                        lot_key=str(lot_key) if lot_key is not None else None,
+                        finalize_lot=finalize_lot,
                     )
                 return HTTPStatus.OK, result
 
@@ -130,6 +135,23 @@ class RoastApiDispatcher:
                 )
                 parity = self._parity.run_six_mode_parity(stream, micro_batch_size=4, seed=seed)
                 return HTTPStatus.OK, parity.to_dict()
+
+            if verb == "POST" and path == "/api/v1/roasts/reconcile":
+                body = self._parse_json_body(raw_body)
+                num_items = int(body.get("items", 32))
+                seed = int(body.get("seed", 1505))
+                chunk_size = int(body.get("chunk_size", 4))
+                baseline_offset = float(body.get("baseline_offset", 0.0))
+                stream = self._parity.generate_synthetic_roast_stream(
+                    num_items=max(2, min(num_items, 2000)),
+                    seed=seed,
+                )
+                report = self._parity.run_split_batch_reconcile(
+                    stream,
+                    chunk_size=max(1, chunk_size),
+                    baseline_offset=baseline_offset,
+                )
+                return HTTPStatus.OK, report.to_dict()
 
             return HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {verb} {path}"}
 

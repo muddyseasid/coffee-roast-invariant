@@ -203,6 +203,38 @@ class MaillardStepOptService:
                 weight_digest=self._compute_weight_digest(weights_after),
             )
 
+    def noop_step(
+        self,
+        profile_epoch: int | None = None,
+    ) -> OptimizerStepResult:
+        """Record a model-skipped batch without changing weights or step index.
+
+        Alerted or held roasts must not train the formal model, so the
+        checkpoint still captures a well-formed optimizer result while weights,
+        step counter, and gradient buffers remain exactly as they were.
+        """
+        epoch = self._active_epoch if profile_epoch is None else int(profile_epoch)
+        if epoch != self._active_epoch:
+            raise ValueError(
+                f"Epoch fence violation in optimizer step: got {epoch}, active {self._active_epoch}"
+            )
+        self._staged_weights_and_grads.clear()
+        weights = self.current_weights_tuple()
+        self._last_lr = self.cosine_lr(self._step_index)
+        self._last_grad_norm = Decimal("0")
+        self._was_clipped = False
+        return OptimizerStepResult(
+            profile_epoch=self._active_epoch,
+            step_index=self._step_index,
+            applied_lr=self._quantize(self._last_lr),
+            raw_grad_norm=self._quantize(Decimal("0")),
+            clipped_grad_norm=self._quantize(Decimal("0")),
+            was_clipped=False,
+            weights_before=weights,
+            weights_after=weights,
+            weight_digest=self._compute_weight_digest(weights),
+        )
+
     def reset_to_checkpoint(
         self,
         new_profile_epoch: int,
