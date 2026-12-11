@@ -1,0 +1,45 @@
+{
+  "intake": {
+    "shard_radix": 8,
+    "min_temp_c": 20.0,
+    "max_temp_c": 290.0,
+    "min_airflow_cfm": 0.0,
+    "max_airflow_cfm": 1200.0,
+    "reject_future_ticks": true
+  },
+  "scaler": {
+    "epsilon": "1e-9",
+    "saturation_bound": "6.0",
+    "target_caramel_temp_c": "205.0",
+    "decimal_precision": 28
+  },
+  "reducer": {
+    "radix_buckets": 8,
+    "decimal_precision": 28,
+    "quantize_places": "0.000000000001"
+  },
+  "optimizer": {
+    "base_lr": "0.08",
+    "min_lr": "0.005",
+    "cosine_horizon_steps": 24,
+    "l2_clip_norm": "1.5",
+    "weight_decay": "0.001",
+    "decimal_precision": 28
+  },
+  "scorch_gate": {
+    "drift_z_threshold": "2.5",
+    "quarantine_score_limit": "2.2",
+    "extreme_temp_z_cap": "4.0",
+    "ema_alpha": "0.25",
+    "min_drums_for_quarantine": 2
+  },
+  "checkpoint_store": {
+    "db_path": ":memory:",
+    "json_mirror_path": null,
+    "busy_timeout_ms": 5000
+  },
+  "http": {
+    "host": "127.0.0.1",
+    "port": 8000
+  }
+}

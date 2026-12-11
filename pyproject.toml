@@ -1,0 +1,20 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "coffee-roast-invariant"
+version = "0.1.0"
+description = "Batch-invariant multi-drum hot-air coffee bean roasting telemetry aggregation and caramelization modeling engine using Python 3.11 stdlib."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+coffee-roast-invariant = "coffee_roast_invariant.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
